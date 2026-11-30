@@ -58,7 +58,12 @@ $env:AGENTFORGE_TOKEN = "<random string, 24+ chars>"   # or one is generated per
 agentforge serve                         # open http://127.0.0.1:8765/ for the web UI
 curl -X POST http://127.0.0.1:8765/agent   -H "Authorization: Bearer $env:AGENTFORGE_TOKEN" -H "Content-Type: application/json" -d '{"goal":"what is 6*7"}'
 curl -X POST http://127.0.0.1:8765/company -H "Authorization: Bearer $env:AGENTFORGE_TOKEN" -H "Content-Type: application/json" -d '{"mission":"a pet-food startup","name":"PawFuel"}'
+curl --no-buffer -X POST http://127.0.0.1:8765/company/stream -H "Authorization: Bearer $env:AGENTFORGE_TOKEN" -H "Content-Type: application/json" -d '{"mission":"a pet-food startup","name":"PawFuel"}'
 ```
+
+The company stream sends named server-sent events with JSON data. `run_started` lists the roles and the output folder. `task_started`, `provider_fallback`, `task_completed`, and `task_failed` track each role. A `task_completed` event includes the saved document and its text. `run_completed` returns the report, paths, and any failed tasks. A runtime error ends the stream with `run_failed`.
+
+Each streamed run writes to a separate folder under `workspace/`. An accepted run continues writing its files if you close the connection.
 
 ## Security design
 
