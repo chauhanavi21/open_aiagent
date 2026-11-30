@@ -65,6 +65,21 @@ The company stream sends named server-sent events with JSON data. `run_started` 
 
 Each streamed run writes to a separate folder under `workspace/`. An accepted run continues writing its files if you close the connection.
 
+### Saved company runs
+
+Open the web UI, enter the API token and a mission, and select **Run company**. The timeline updates as roles start and finish. Open a role's document as soon as it is ready, or open the company report when the run finishes. Each run has its own output folder, so you can reuse a display name.
+
+The browser remembers the selected run in the URL. Enter the current API token after refreshing to reopen it, or select a previous run under **Run history**. AgentForge saves progress to SQLite in `data_dir` and documents in `workspace_dir`. A server interruption leaves completed role documents available and marks unfinished runs as interrupted. Use the same directories after restarting to recover them.
+
+The saved run API uses the same bearer token as the other endpoints.
+
+| Request | Result |
+|---|---|
+| `POST /company/runs` | Queues a JSON `mission` and optional `name`. Returns a run `id` with HTTP 202. Send the same optional `Idempotency-Key` when retrying a submission. |
+| `GET /company/runs?offset=0` | Lists saved runs, newest first, up to 20 per page. |
+| `GET /company/runs/{id}` | Returns the run status, role progress, and available document paths. |
+| `GET /company/runs/{id}/documents/{key}` | Returns the document for a completed role or the company report using the key `report`. |
+
 In the web UI, choose **Run company** to follow the roles and model switches as they happen. **Read document** opens each finished draft while the other roles work. The completed report appears below the timeline.
 
 ## Security design
@@ -83,4 +98,4 @@ See [`SECURITY.md`](SECURITY.md) for the checklist mapping, trade-offs and items
 
 ## Roadmap
 
-Richer planner, pluggable vector embeddings, model token streaming, persisted run history.
+Richer planner, pluggable vector embeddings, model token streaming.
