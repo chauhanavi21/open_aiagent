@@ -1,5 +1,7 @@
 """Static web UI assets. Served same-origin with a strict CSP."""
 
+from .saved_runs_ui import SAVED_RUNS_CSS, SAVED_RUNS_HTML, SAVED_RUNS_JS
+
 INDEX_HTML = """<!DOCTYPE html>
 <html lang="en"><head>
 <meta charset="utf-8">
@@ -45,6 +47,7 @@ pre {
 }
 code, .provider { overflow-wrap: anywhere; }
 @media (prefers-reduced-motion: reduce) { .task { transition: none; } }
+""" + SAVED_RUNS_CSS + """
 </style>
 </head><body>
 <main>
@@ -52,17 +55,21 @@ code, .provider { overflow-wrap: anywhere; }
   <p class="muted">Local only. Your token stays in this page's memory and is never stored.</p>
   <label>API token<input id="token" type="password" autocomplete="off"></label>
   <label>Goal or company mission<textarea id="text" rows="3" maxlength="2000"></textarea></label>
+  <label>Company run name (optional)<input id="run-name" maxlength="120"></label>
   <div class="actions">
     <button id="agent" type="button">Run agent</button>
     <button id="company" type="button">Run company</button>
   </div>
   <p id="status" role="status">Ready.</p>
+  <pre id="out" hidden></pre>
   <section id="run" aria-labelledby="run-heading" hidden>
     <h2 id="run-heading">Company run</h2>
+    <p id="run-status" role="status"></p>
     <p class="muted">Output folder <code id="folder"></code></p>
     <ol id="timeline" class="timeline"></ol>
+    <div id="run-report"></div>
   </section>
-  <pre id="out" hidden></pre>
+""" + SAVED_RUNS_HTML + """
 </main>
 <script src="/app.js"></script>
 </body></html>
@@ -76,18 +83,20 @@ const runPanel = document.getElementById("run");
 const timeline = document.getElementById("timeline");
 const out = document.getElementById("out");
 
-async function post(path, payload) {
-  const response = await fetch(path, {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      "Authorization": "Bearer " + document.getElementById("token").value,
-    },
-    body: JSON.stringify(payload),
-  });
+async function apiRequest(path, payload, key) {
+  const headers = { "Authorization": "Bearer " + document.getElementById("token").value };
+  const options = { headers };
+  if (payload !== undefined) {
+    headers["Content-Type"] = "application/json";
+    options.method = "POST";
+    options.body = JSON.stringify(payload);
+  }
+  if (key) headers["Idempotency-Key"] = key;
+  const response = await fetch(path, options);
   if (!response.ok) {
-    const { error } = await response.json();
-    throw new Error(error || "Request failed.");
+    const { error } = await response.json().catch(() => ({}));
+    const message = response.status === 401 ? "Enter a valid API token." : error || "Request failed.";
+    throw Object.assign(new Error(message), { status: response.status });
   }
   return response;
 }
@@ -109,7 +118,7 @@ function createRole({ title, document: draft }) {
   heading.append(element("strong", title), badge);
   item.append(heading, element("p", draft, "muted"), provider);
   timeline.append(item);
-  return { item, badge, provider, previousProviders: [] };
+  return { item, badge, provider };
 }
 
 function setRoleState(role, state, label) {
@@ -117,44 +126,9 @@ function setRoleState(role, state, label) {
   role.badge.textContent = label;
 }
 
-function showProvider(role, brain) {
-  role.provider.hidden = false;
-  const providers = [...role.previousProviders, brain].join(" → ");
-  role.provider.textContent = providers + (role.previousProviders.length ? " · fallback" : "");
-}
-
-function showDocument(role, file, output) {
-  const details = document.createElement("details");
-  details.append(element("summary", "Read document"), element("code", file), element("pre", output));
-  role.item.append(details);
-}
-
-async function readEvents(response, onEvent) {
-  const reader = response.body.getReader();
-  const decoder = new TextDecoder();
-  let buffer = "";
-  try {
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) throw new Error("Connection ended before the final report.");
-      buffer += decoder.decode(value, { stream: true });
-      let end;
-      while ((end = buffer.indexOf("\n\n")) !== -1) {
-        const [event, data] = buffer.slice(0, end).split("\n");
-        buffer = buffer.slice(end + 2);
-        if (event.startsWith("event: ") && data?.startsWith("data: ")) {
-          if (onEvent(event.slice(7), JSON.parse(data.slice(6)))) return;
-        }
-      }
-    }
-  } finally {
-    reader.releaseLock();
-  }
-}
-
 async function runAgent(goal) {
   statusText.textContent = "Agent running…";
-  const response = await post("/agent", { goal });
+  const response = await apiRequest("/agent", { goal });
   const result = await response.json();
   out.textContent = result.answer + (result.brain
     ? "\n\n[brain: " + result.brain + (result.degraded ? ", fallback" : "") + "]"
@@ -163,73 +137,9 @@ async function runAgent(goal) {
   statusText.textContent = "Agent finished.";
 }
 
-async function runCompany(mission) {
-  statusText.textContent = "Starting company run…";
-  const response = await post("/company/stream", { mission });
-  const roles = new Map();
-  let folder;
-  let finished = 0;
-
-  function onEvent(event, data) {
-    if (event === "run_started") {
-      folder = data.folder;
-      document.getElementById("folder").textContent = folder;
-      for (const task of data.tasks) roles.set(task.task, createRole(task));
-      runPanel.hidden = false;
-      statusText.textContent = "Company run started.";
-      return false;
-    }
-    if (event === "run_completed") {
-      out.textContent = data.report;
-      out.hidden = false;
-      statusText.textContent = data.failed_tasks.length
-        ? "Run finished with " + data.failed_tasks.length + " failed roles."
-        : "Company report ready.";
-      return true;
-    }
-    if (event === "run_failed") {
-      statusText.textContent = data.error;
-      for (const role of roles.values()) {
-        if (["queued", "running"].includes(role.item.dataset.state)) setRoleState(role, "stopped", "Stopped");
-      }
-      return true;
-    }
-
-    const role = roles.get(data.task);
-    if (!role) return false;
-    if (event === "task_started") {
-      setRoleState(role, "running", "Running");
-      showProvider(role, data.brain);
-    } else if (event === "provider_fallback") {
-      role.previousProviders.push(data.previous);
-      showProvider(role, data.brain);
-    } else if (event === "task_completed" || event === "task_failed") {
-      if (event === "task_completed") {
-        setRoleState(role, "ready", "Ready");
-        showDocument(role, data.file, data.output);
-      } else {
-        setRoleState(role, "failed", "Failed");
-        role.item.append(element("p", data.error));
-      }
-      finished += 1;
-      statusText.textContent = finished + " of " + roles.size + " roles finished.";
-    }
-    return false;
-  }
-
-  try {
-    await readEvents(response, onEvent);
-  } catch (error) {
-    if (!folder) throw error;
-    statusText.textContent = "Connection ended. Check the output folder for the final report.";
-  }
-}
-
 async function start(run) {
   agentButton.disabled = true;
   companyButton.disabled = true;
-  runPanel.hidden = true;
-  timeline.replaceChildren();
   out.hidden = true;
   out.textContent = "";
   try {
@@ -243,5 +153,6 @@ async function start(run) {
 }
 
 agentButton.onclick = () => start(runAgent);
-companyButton.onclick = () => start(runCompany);
+""" + SAVED_RUNS_JS + r"""
+companyButton.onclick = () => start(savedRuns);
 """

@@ -4,14 +4,21 @@ from __future__ import annotations
 import hmac
 import json
 import logging
+import re
 import secrets
 import sys
+from hashlib import sha256
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from threading import Lock
 
 from .agent import Runtime
 from .company import Company, CompanyRun
+from .run_history import RunConflict, RunHistory, RunQueueFull
+from .run_queue import RunQueue
+from .tools import ToolContext, build_tools
 from .webui import APP_JS, INDEX_HTML
+from .workspace import WorkspaceError
 
 MAX_BODY = 64 * 1024
 log = logging.getLogger("agentforge.server")
@@ -39,6 +46,8 @@ def _company_result(run: CompanyRun) -> dict:
 
 def make_server(runtime: Runtime, token: str) -> ThreadingHTTPServer:
     company = Company(runtime.agent, runtime.workspace, runtime.memory)
+    saved_company = Company(runtime.agent, runtime.workspace, runtime.memory,
+                            scoped_tools=lambda workspace: build_tools(ToolContext(runtime.memory, workspace, runtime.config)))
     token_bytes = token.encode()
 
     class Handler(BaseHTTPRequestHandler):
@@ -57,21 +66,42 @@ def make_server(runtime: Runtime, token: str) -> ThreadingHTTPServer:
             self.send_header("Cache-Control", "no-store")
             self.send_header("X-Content-Type-Options", "nosniff")
             self.end_headers()
-            self.wfile.write(body)
-            log.info("request", extra={"method": self.command, "path": self.path, "status": status})
+            try:
+                self.wfile.write(body)
+            except ConnectionError:
+                return
+            log.info("request", extra={"method": self.command, "path": self.path.partition("?")[0], "status": status})
 
         def _authorized(self) -> bool:
             header = self.headers.get("Authorization", "")
             return header.startswith("Bearer ") and hmac.compare_digest(header[7:].encode(), token_bytes)
 
-        def _read_json(self) -> dict | None:
-            if "application/json" not in self.headers.get("Content-Type", ""):
-                return None
+        def _require_auth(self) -> bool:
+            if self._authorized():
+                return True
+            log.warning("authentication failed", extra={"event": "auth_failure", "path": self.path.partition("?")[0],
+                                                        "client": self.client_address[0]})
+            # Windows can reset a connection on close if a small POST body is still unread.
+            if self.command == "POST" and (length := self._body_length()):
+                self.connection.settimeout(1)
+                try:
+                    self.rfile.read(length)
+                except OSError:
+                    return False
+                finally:
+                    self.connection.settimeout(self.timeout)
+            self._send(401, {"error": "unauthorized"})
+            return False
+
+        def _body_length(self) -> int | None:
             try:
                 length = int(self.headers.get("Content-Length", ""))
             except ValueError:
                 return None
-            if not 0 < length <= MAX_BODY:
+            return length if 0 < length <= MAX_BODY else None
+
+        def _read_json(self) -> dict | None:
+            if "application/json" not in self.headers.get("Content-Type", "") or not (length := self._body_length()):
                 return None
             try:
                 data = json.loads(self.rfile.read(length))
@@ -99,16 +129,44 @@ def make_server(runtime: Runtime, token: str) -> ThreadingHTTPServer:
                 self._send_static("text/html", INDEX_HTML)
             elif self.path == "/app.js":
                 self._send_static("text/javascript", APP_JS)
+            elif self.path.partition("?")[0] == "/company/runs" or self.path.startswith("/company/runs/"):
+                if self._require_auth():
+                    try:
+                        self._get_runs()
+                    except Exception:
+                        log.exception("could not read company history")
+                        self._send(500, {"error": "Could not read company history."})
             else:
                 self._send(404, {"error": "not found"})
 
-        def do_POST(self) -> None:
-            if self.path not in ("/agent", "/company", "/company/stream"):
+        def _get_runs(self) -> None:
+            path, _, query = self.path.partition("?")
+            if path == "/company/runs":
+                offset = re.fullmatch(r"offset=([0-9]{1,6})", query)
+                if query and not offset:
+                    return self._send(400, {"error": "Invalid history page."})
+                return self._send(200, history.list(int(offset[1]) if offset else 0))
+            match = re.fullmatch(r"/company/runs/([0-9a-f]{32})(?:/documents/([a-z0-9_-]{1,40}))?", path)
+            if not match or query:
                 return self._send(404, {"error": "not found"})
-            if not self._authorized():
-                log.warning("authentication failed", extra={"event": "auth_failure", "path": self.path,
-                                                            "client": self.client_address[0]})
-                return self._send(401, {"error": "unauthorized"})
+            run_id, key = match.groups()
+            if key is None:
+                run = history.get(run_id)
+                return self._send(200, run) if run else self._send(404, {"error": "Run not found."})
+            file = history.document(run_id, key)
+            if file:
+                try:
+                    document = runtime.workspace.read(file)
+                except WorkspaceError:
+                    return self._send(404, {"error": "Document not available."})
+                return self._send(200, {"name": file.rsplit("/", 1)[-1], "content": document})
+            self._send(404, {"error": "Document not available."})
+
+        def do_POST(self) -> None:
+            if self.path not in ("/agent", "/company", "/company/stream", "/company/runs"):
+                return self._send(404, {"error": "not found"})
+            if not self._require_auth():
+                return
             body = self._read_json()
             if body is None:
                 return self._send(400, {"error": "invalid request"})
@@ -123,9 +181,20 @@ def make_server(runtime: Runtime, token: str) -> ThreadingHTTPServer:
                 mission, name = body.get("mission"), body.get("name", "")
                 if not isinstance(mission, str) or not isinstance(name, str):
                     return self._send(400, {"error": "invalid request"})
+                if self.path == "/company/runs":
+                    key = self.headers.get("Idempotency-Key")
+                    if key is not None and not re.fullmatch(r"[A-Za-z0-9_-]{16,128}", key):
+                        return self._send(400, {"error": "Invalid request key."})
+                    if len(name.strip()) > 120:
+                        return self._send(400, {"error": "Use a run name of up to 120 characters."})
+                    return self._send(202, {"id": run_queue.submit(mission, name, key)})
                 if self.path == "/company/stream":
                     return self._stream_company(mission, name)
                 self._send(200, _company_result(company.run(mission, name)))
+            except RunConflict as exc:
+                self._send(409, {"error": str(exc)})
+            except RunQueueFull as exc:
+                self._send(503, {"error": str(exc)})
             except ValueError:
                 self._send(400, {"error": "invalid request"})
             except Exception:  # noqa: BLE001 - never leak internals to clients
@@ -172,7 +241,26 @@ def make_server(runtime: Runtime, token: str) -> ThreadingHTTPServer:
                 result["failed_tasks"] = [outcome.task for outcome in run.outcomes if outcome.failed]
                 publish("run_completed", result)
 
-    return ThreadingHTTPServer((runtime.config.host, runtime.config.port), Handler)
+    class Server(ThreadingHTTPServer):
+        queue: RunQueue | None = None
+
+        def server_close(self) -> None:
+            try:
+                super().server_close()
+            finally:
+                if self.queue is not None:
+                    self.queue.close()
+
+    server = Server((runtime.config.host, runtime.config.port), Handler)
+    try:
+        workspace_key = sha256(str(runtime.workspace.root).encode()).hexdigest()[:16]
+        history = RunHistory(Path(runtime.config.data_dir) / f"runs-{workspace_key}.sqlite3")
+        run_queue = RunQueue(saved_company, history)
+        server.queue = run_queue
+    except Exception:
+        server.server_close()
+        raise
+    return server
 
 
 def new_token() -> str:
