@@ -1,7 +1,7 @@
 """Sandboxed workspace: every file operation is confined to one root directory."""
 from __future__ import annotations
 
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 
 ALLOWED_SUFFIXES = {".md", ".txt", ".json", ".csv"}
 MAX_BYTES = 200_000
@@ -20,8 +20,8 @@ class Workspace:
         rel = (rel or "").strip()
         if not rel or "\x00" in rel or len(rel) > 200:
             raise WorkspaceError("invalid path")
-        candidate = Path(rel)
-        if candidate.is_absolute() or candidate.drive:
+        candidate = Path(rel.replace("\\", "/"))
+        if candidate.is_absolute() or PureWindowsPath(rel).drive:
             raise WorkspaceError("absolute paths are not allowed")
         full = (self.root / candidate).resolve()
         try:
