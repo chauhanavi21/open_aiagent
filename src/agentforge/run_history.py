@@ -27,6 +27,7 @@ class RunTask(NamedTuple):
     role: str
     title: str
     needs: tuple[str, ...]
+    document: str = ""
 
 
 class RunHistory:
@@ -61,6 +62,7 @@ class RunHistory:
                     key TEXT NOT NULL,
                     role TEXT NOT NULL,
                     title TEXT NOT NULL,
+                    document TEXT NOT NULL,
                     needs TEXT NOT NULL,
                     status TEXT NOT NULL CHECK(status IN ('queued','running','completed','failed','interrupted','skipped')),
                     started_at REAL,
@@ -106,9 +108,9 @@ class RunHistory:
                 (id,name,mission,status,created_at,request_key,owner,lease_until)
                 VALUES (?,?,?,'queued',?,?,?,?)""",
                 (run_id, name, mission, now, request_key, self._owner, now + LEASE_SECONDS))
-            db.executemany("""INSERT INTO company_run_tasks (run_id,position,key,role,title,needs,status)
-                VALUES (?,?,?,?,?,?,'queued')""",
-                [(run_id, i, task.key, task.role, task.title, json.dumps(task.needs)) for i, task in enumerate(tasks)])
+            db.executemany("""INSERT INTO company_run_tasks (run_id,position,key,role,title,document,needs,status)
+                VALUES (?,?,?,?,?,?,?,'queued')""",
+                [(run_id, i, task.key, task.role, task.title, task.document, json.dumps(task.needs)) for i, task in enumerate(tasks)])
         return run_id, True
 
     def start(self, run_id: str, folder: str) -> bool:
@@ -179,7 +181,7 @@ class RunHistory:
                 revision, report_file FROM company_runs WHERE id=?""", (run_id,)).fetchone()
             if row is None:
                 return None
-            tasks = db.execute("""SELECT key, role, title, needs, status, started_at, finished_at, file, brain, degraded
+            tasks = db.execute("""SELECT key, role, title, document, needs, status, started_at, finished_at, file, brain, degraded
                 FROM company_run_tasks WHERE run_id=? ORDER BY position""", (run_id,)).fetchall()
         return {**row, "tasks": [{**task, "needs": json.loads(task["needs"]), "degraded": bool(task["degraded"])} for task in tasks]}
 

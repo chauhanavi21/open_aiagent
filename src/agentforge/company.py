@@ -11,10 +11,17 @@ from dataclasses import dataclass, field
 from uuid import uuid4
 
 from .agent import Agent
-from .tools import slugify
+from .tools import Tool, slugify
 from .workspace import Workspace
 
 Progress = Callable[[str, dict[str, object]], None]
+
+
+def normalize_mission(mission: str) -> str:
+    mission = " ".join(mission.split())
+    if not 3 <= len(mission) <= 300:
+        raise ValueError("mission must be 3-300 characters")
+    return mission
 
 
 @dataclass(frozen=True)
@@ -78,11 +85,12 @@ class CompanyRun:
 class Company:
     def __init__(self, agent: Agent, workspace: Workspace, memory=None,
                  roster: dict[str, Role] | None = None, tasks: tuple[Task, ...] = DEFAULT_TASKS,
-                 max_parallel: int = 3) -> None:
+                 max_parallel: int = 3, scoped_tools: Callable[[Workspace], dict[str, Tool]] | None = None) -> None:
         self.max_parallel = max(1, min(max_parallel, 8))
         self.agent, self.workspace, self.memory = agent, workspace, memory
         self.roster = roster or ROSTER
         self.tasks = tasks
+        self.scoped_tools = scoped_tools
         self._check_graph()
 
     def _check_graph(self) -> None:
@@ -97,13 +105,16 @@ class Company:
     def run(self, mission: str, name: str = "", *, on_progress: Progress | None = None,
             separate_folder: bool = False) -> CompanyRun:
         """Publish progress on the threads running the tasks when an observer is supplied."""
-        mission = " ".join(mission.split())
-        if not 3 <= len(mission) <= 300:
-            raise ValueError("mission must be 3-300 characters")
+        mission = normalize_mission(mission)
         slug = slugify(name or mission)
         folder = f"company-{slug}-{uuid4().hex}" if separate_folder else f"company-{slug}"
         run = CompanyRun(name=name.strip() or slug, mission=mission, folder=folder)
         results: dict[str, str] = {}
+        run_agent = self.agent
+        if separate_folder and self.scoped_tools is not None:
+            run_root = self.workspace.resolve(f"{folder}/REPORT.md").parent
+            tools = self.scoped_tools(Workspace(run_root))
+            run_agent = Agent(self.agent.brains, tools, self.agent.max_steps)
 
         def emit(event: str, **data: object) -> None:
             if on_progress is not None:
@@ -118,7 +129,7 @@ class Company:
         def execute(task: Task) -> TaskOutcome:
             role = self.roster[task.role]
             context = "\n\n".join(results[k] for k in task.needs)
-            agent = self.agent.with_role(role.title, role.tools)
+            agent = run_agent.with_role(role.title, role.tools)
             emit("task_started", task=task.key, brain=agent.brain.name)
 
             def fallback(previous: str, next_brain: str) -> None:

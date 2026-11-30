@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from pathlib import Path, PureWindowsPath
+from tempfile import NamedTemporaryFile
 
 ALLOWED_SUFFIXES = {".md", ".txt", ".json", ".csv"}
 MAX_BYTES = 200_000
@@ -46,5 +47,12 @@ class Workspace:
             raise WorkspaceError("content too large")
         path = self.resolve(rel)
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_bytes(data)
+        temporary = NamedTemporaryFile(dir=path.parent, prefix=".write-", delete=False)
+        scratch = Path(temporary.name)
+        try:
+            with temporary:
+                temporary.write(data)
+            scratch.replace(path)
+        finally:
+            scratch.unlink(missing_ok=True)
         return str(path.relative_to(self.root)).replace("\\", "/")
