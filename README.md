@@ -65,6 +65,8 @@ The company stream sends named server-sent events with JSON data. `run_started` 
 
 Each streamed run writes to a separate folder under `workspace/`. An accepted run continues writing its files if you close the connection.
 
+In the web UI, choose **Run company** to follow the roles and model switches as they happen. **Read document** opens each finished draft while the other roles work. The completed report appears below the timeline.
+
 ## Security design
 
 See [`SECURITY.md`](SECURITY.md) for the checklist mapping, trade-offs and items that do not apply. CI runs tests, bandit (SAST) and pip-audit on every push and weekly.
@@ -81,4 +83,4 @@ See [`SECURITY.md`](SECURITY.md) for the checklist mapping, trade-offs and items
 
 ## Roadmap
 
-Richer planner, pluggable vector embeddings, streaming responses, persisted run history.
+Richer planner, pluggable vector embeddings, model token streaming, persisted run history.
