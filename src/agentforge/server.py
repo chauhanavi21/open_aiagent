@@ -7,9 +7,10 @@ import logging
 import secrets
 import sys
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from threading import Lock
 
 from .agent import Runtime
-from .company import Company
+from .company import Company, CompanyRun
 from .webui import APP_JS, INDEX_HTML
 
 MAX_BODY = 64 * 1024
@@ -29,6 +30,11 @@ def configure_logging() -> None:
     handler = logging.StreamHandler(sys.stderr)
     handler.setFormatter(_JsonFormatter())
     logging.basicConfig(level=logging.INFO, handlers=[handler], force=True)
+
+
+def _company_result(run: CompanyRun) -> dict:
+    return {"name": run.name, "folder": run.folder, "report": run.report,
+            "files": [outcome.file for outcome in run.outcomes]}
 
 
 def make_server(runtime: Runtime, token: str) -> ThreadingHTTPServer:
@@ -97,7 +103,7 @@ def make_server(runtime: Runtime, token: str) -> ThreadingHTTPServer:
                 self._send(404, {"error": "not found"})
 
         def do_POST(self) -> None:
-            if self.path not in ("/agent", "/company"):
+            if self.path not in ("/agent", "/company", "/company/stream"):
                 return self._send(404, {"error": "not found"})
             if not self._authorized():
                 log.warning("authentication failed", extra={"event": "auth_failure", "path": self.path,
@@ -117,14 +123,54 @@ def make_server(runtime: Runtime, token: str) -> ThreadingHTTPServer:
                 mission, name = body.get("mission"), body.get("name", "")
                 if not isinstance(mission, str) or not isinstance(name, str):
                     return self._send(400, {"error": "invalid request"})
-                run = company.run(mission, name)
-                self._send(200, {"name": run.name, "folder": run.folder, "report": run.report,
-                                 "files": [o.file for o in run.outcomes]})
+                if self.path == "/company/stream":
+                    return self._stream_company(mission, name)
+                self._send(200, _company_result(company.run(mission, name)))
             except ValueError:
                 self._send(400, {"error": "invalid request"})
             except Exception:  # noqa: BLE001 - never leak internals to clients
                 log.exception("unhandled error")
                 self._send(500, {"error": "internal error"})
+
+        def _stream_company(self, mission: str, name: str) -> None:
+            started = False
+            connected = True
+            lock = Lock()
+
+            def publish(event: str, data: dict[str, object]) -> None:
+                nonlocal started, connected
+                with lock:  # Concurrent workers must write a whole event at a time.
+                    if not connected:
+                        return
+                    try:
+                        if not started:
+                            started = True
+                            self.close_connection = True
+                            self.send_response(200)
+                            self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+                            self.send_header("Cache-Control", "no-store, no-transform")
+                            self.send_header("X-Content-Type-Options", "nosniff")
+                            self.send_header("Connection", "close")
+                            self.end_headers()
+                            log.info("request", extra={"method": self.command, "path": self.path, "status": 200})
+                        body = json.dumps(data, separators=(",", ":"))
+                        self.wfile.write(f"event: {event}\ndata: {body}\n\n".encode())
+                        self.wfile.flush()
+                    except OSError:
+                        # The accepted run still writes its report if the viewer disconnects.
+                        connected = False
+
+            try:
+                run = company.run(mission, name, on_progress=publish, separate_folder=True)
+            except Exception:
+                if not started:
+                    raise
+                log.exception("company stream failed")
+                publish("run_failed", {"error": "The company run could not finish."})
+            else:
+                result = _company_result(run)
+                result["failed_tasks"] = [outcome.task for outcome in run.outcomes if outcome.failed]
+                publish("run_completed", result)
 
     return ThreadingHTTPServer((runtime.config.host, runtime.config.port), Handler)
 

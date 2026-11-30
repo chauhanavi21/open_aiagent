@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import Callable
 from dataclasses import dataclass, field
 
 from .brains import Brain, BrainError, Step, make_brains
@@ -20,6 +21,7 @@ class RunResult:
     steps: list[Step] = field(default_factory=list)
     brain: str = ""
     degraded: bool = False  # True when the preferred brain failed and a later one in the chain answered
+    failed: bool = False
 
 
 class Agent:
@@ -44,7 +46,8 @@ class Agent:
             return self.tools
         return {k: t for k, t in self.tools.items() if k in self.allowed_tools}
 
-    def run(self, goal: str, context: str = "") -> RunResult:
+    def run(self, goal: str, context: str = "", *,
+            on_fallback: Callable[[str, str], None] | None = None) -> RunResult:
         goal = goal.strip()
         if not goal:
             raise ValueError("goal is empty")
@@ -57,10 +60,12 @@ class Agent:
             except BrainError as exc:
                 log.warning("brain failed", extra={"brain": brain.name, "error": str(exc)})
                 errors.append(f"{brain.name}: {exc}")
+                if on_fallback is not None and index + 1 < len(self.brains):
+                    on_fallback(brain.name, self.brains[index + 1].name)
                 continue
             result.degraded = index > 0
             return result
-        return RunResult("All brains failed: " + "; ".join(errors), brain=self.brains[-1].name)
+        return RunResult("All brains failed: " + "; ".join(errors), brain=self.brains[-1].name, failed=True)
 
     def _loop(self, brain: Brain, goal: str, context: str) -> RunResult:
         tools = self._visible_tools()

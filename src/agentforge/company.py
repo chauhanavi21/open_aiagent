@@ -5,12 +5,16 @@ with the local brain and gets smarter if a third-party brain is plugged in.
 """
 from __future__ import annotations
 
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
+from uuid import uuid4
 
 from .agent import Agent
 from .tools import slugify
 from .workspace import Workspace
+
+Progress = Callable[[str, dict[str, object]], None]
 
 
 @dataclass(frozen=True)
@@ -59,6 +63,7 @@ class TaskOutcome:
     output: str
     brain: str
     degraded: bool
+    failed: bool = False
 
 
 @dataclass
@@ -89,20 +94,50 @@ class Company:
                 raise ValueError(f"task '{t.key}' depends on a task that is not defined before it")
             done.add(t.key)
 
-    def run(self, mission: str, name: str = "") -> CompanyRun:
+    def run(self, mission: str, name: str = "", *, on_progress: Progress | None = None,
+            separate_folder: bool = False) -> CompanyRun:
+        """Publish progress on the threads running the tasks when an observer is supplied."""
         mission = " ".join(mission.split())
         if not 3 <= len(mission) <= 300:
             raise ValueError("mission must be 3-300 characters")
         slug = slugify(name or mission)
-        run = CompanyRun(name=name.strip() or slug, mission=mission, folder=f"company-{slug}")
+        folder = f"company-{slug}-{uuid4().hex}" if separate_folder else f"company-{slug}"
+        run = CompanyRun(name=name.strip() or slug, mission=mission, folder=folder)
         results: dict[str, str] = {}
+
+        def emit(event: str, **data: object) -> None:
+            if on_progress is not None:
+                on_progress(event, data)
+
+        if on_progress is not None:
+            emit("run_started", name=run.name, folder=run.folder, tasks=[
+                {"task": task.key, "title": self.roster[task.role].title, "document": task.document}
+                for task in self.tasks
+            ])
 
         def execute(task: Task) -> TaskOutcome:
             role = self.roster[task.role]
             context = "\n\n".join(results[k] for k in task.needs)
-            res = self.agent.with_role(role.title, role.tools).run(f"Write a {task.document} for {mission}", context)
-            rel = self.workspace.write(f"{run.folder}/{task.key}.md", res.answer)
-            return TaskOutcome(task.key, role.key, role.title, rel, res.answer, res.brain, res.degraded)
+            agent = self.agent.with_role(role.title, role.tools)
+            emit("task_started", task=task.key, brain=agent.brain.name)
+
+            def fallback(previous: str, next_brain: str) -> None:
+                emit("provider_fallback", task=task.key, previous=previous, brain=next_brain)
+
+            try:
+                res = agent.run(f"Write a {task.document} for {mission}", context,
+                                on_fallback=fallback if on_progress is not None else None)
+                output = "All model providers failed." if res.failed else res.answer
+                rel = self.workspace.write(f"{run.folder}/{task.key}.md", output)
+            except Exception:
+                emit("task_failed", task=task.key, error="The role could not finish its document.")
+                raise
+            if res.failed:
+                emit("task_failed", task=task.key, brain=res.brain, error=output)
+            else:
+                emit("task_completed", task=task.key, file=rel, output=output, brain=res.brain,
+                     degraded=res.degraded)
+            return TaskOutcome(task.key, role.key, role.title, rel, output, res.brain, res.degraded, res.failed)
 
         pending = list(self.tasks)
         with ThreadPoolExecutor(max_workers=self.max_parallel) as pool:
@@ -125,6 +160,6 @@ class Company:
         lines = [f"# {run.name}: company report", "", f"**Mission:** {run.mission}", "",
                  "| Task | Owner | Output | Brain |", "|---|---|---|---|"]
         for o in run.outcomes:
-            note = " (fallback)" if o.degraded else ""
+            note = " (failed)" if o.failed else " (fallback)" if o.degraded else ""
             lines.append(f"| {o.task} | {o.title} | [{o.file.split('/')[-1]}]({o.file.split('/')[-1]}) | {o.brain}{note} |")
         return "\n".join(lines) + "\n"
