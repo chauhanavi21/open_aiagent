@@ -13,6 +13,7 @@ from pathlib import Path
 from threading import Lock
 
 from .agent import Runtime
+from .buyers import BuyerResearch, BuyerSearchFailed, UnknownBuyerRecord
 from .company import Company, CompanyRun
 from .run_history import RunConflict, RunHistory, RunQueueFull
 from .run_queue import RunQueue
@@ -22,6 +23,8 @@ from .workspace import WorkspaceError
 
 MAX_BODY = 64 * 1024
 log = logging.getLogger("agentforge.server")
+BUYER_POST = {"products": "add_product", "evidence": "add_evidence", "search": "search",
+              "review": "review", "outcome": "outcome", "draft": "draft"}
 
 
 class _JsonFormatter(logging.Formatter):
@@ -129,6 +132,9 @@ def make_server(runtime: Runtime, token: str) -> ThreadingHTTPServer:
                 self._send_static("text/html", INDEX_HTML)
             elif self.path == "/app.js":
                 self._send_static("text/javascript", APP_JS)
+            elif self.path == "/buyers" or self.path.startswith("/buyers/"):
+                if self._require_auth():
+                    self._buyer_request()
             elif self.path.partition("?")[0] == "/company/runs" or self.path.startswith("/company/runs/"):
                 if self._require_auth():
                     try:
@@ -163,7 +169,7 @@ def make_server(runtime: Runtime, token: str) -> ThreadingHTTPServer:
             self._send(404, {"error": "Document not available."})
 
         def do_POST(self) -> None:
-            if self.path not in ("/agent", "/company", "/company/stream", "/company/runs"):
+            if self.path not in ("/agent", "/company", "/company/stream", "/company/runs") and self.path.removeprefix("/buyers/") not in BUYER_POST:
                 return self._send(404, {"error": "not found"})
             if not self._require_auth():
                 return
@@ -171,6 +177,8 @@ def make_server(runtime: Runtime, token: str) -> ThreadingHTTPServer:
             if body is None:
                 return self._send(400, {"error": "invalid request"})
             try:
+                if self.path.startswith("/buyers/"):
+                    return self._buyer_request(body)
                 if self.path == "/agent":
                     goal = body.get("goal")
                     if not isinstance(goal, str):
@@ -200,6 +208,29 @@ def make_server(runtime: Runtime, token: str) -> ThreadingHTTPServer:
             except Exception:  # noqa: BLE001 - never leak internals to clients
                 log.exception("unhandled error")
                 self._send(500, {"error": "internal error"})
+
+        def _buyer_request(self, body=None) -> None:
+            try:
+                if body is not None:
+                    method = BUYER_POST.get(self.path.removeprefix("/buyers/"))
+                    if method is None:
+                        return self._send(404, {"error": "not found"})
+                    return self._send(200, getattr(buyers, method)(body) or {"ok": True})
+                if self.path == "/buyers":
+                    return self._send(200, buyers.overview())
+                product = re.fullmatch(r"/buyers/([0-9a-f]{24})", self.path)
+                if product:
+                    return self._send(200, buyers.leads(product[1]))
+                self._send(404, {"error": "not found"})
+            except UnknownBuyerRecord as exc:
+                self._send(404, {"error": str(exc)})
+            except BuyerSearchFailed as exc:
+                self._send(502, {"error": str(exc)})
+            except ValueError as exc:
+                self._send(400, {"error": str(exc)})
+            except Exception:
+                log.exception("buyer request failed")
+                self._send(500, {"error": "Buyer research request failed."})
 
         def _stream_company(self, mission: str, name: str) -> None:
             started = False
@@ -254,6 +285,7 @@ def make_server(runtime: Runtime, token: str) -> ThreadingHTTPServer:
     server = Server((runtime.config.host, runtime.config.port), Handler)
     try:
         workspace_key = sha256(str(runtime.workspace.root).encode()).hexdigest()[:16]
+        buyers = BuyerResearch(Path(runtime.config.data_dir) / "buyers.sqlite3")
         history = RunHistory(Path(runtime.config.data_dir) / f"runs-{workspace_key}.sqlite3")
         run_queue = RunQueue(saved_company, history)
         server.queue = run_queue
