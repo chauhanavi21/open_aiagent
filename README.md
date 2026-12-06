@@ -82,6 +82,23 @@ The saved run API uses the same bearer token as the other endpoints.
 
 In the web UI, choose **Run company** to follow the roles and model switches as they happen. **Read document** opens each finished draft while the other roles work. The completed report appears below the timeline.
 
+## Buyer research with Company Map
+
+Start AgentForge with a local `AGENTFORGE_TOKEN` of at least 24 characters and give the same environment variable to the Company Map server. Its **Pipeline → Buyer research** screen uses the authenticated loopback API.
+
+Import a saved buyer pilot or add products in Company Map. Use the same AgentForge configuration for importing, searching and serving.
+
+```powershell
+agentforge buyers-import 'C:/path/to/Buyer Agent Pilot'
+agentforge buyers-search --product 'Redline Rebels'
+agentforge buyers-search --all
+agentforge serve
+```
+
+An explicit search reads public Freelancer listings and saves the query, original links, posted and checked dates, and evidence snapshots. Add other buyer sources in Company Map after checking the original. AgentForge stores the product catalog, evidence, reviews, model and outcomes in `buyers.sqlite3` under the configured data directory.
+
+A small CPU logistic ranker trains on fit and reject labels when they change. Every search checks for new labeled data and saves its observations. Pilot judgments keep their provenance and can be replaced by the owner. Priorities order leads for review. Outreach outcomes are recorded separately for future close-rate analysis. A pitch requires an owner-reviewed fit, current buyer evidence and a public demo URL. Owners review and send their own pitches.
+
 ## Security design
 
 See [`SECURITY.md`](SECURITY.md) for the checklist mapping, trade-offs and items that do not apply. CI runs tests, bandit (SAST) and pip-audit on every push and weekly.

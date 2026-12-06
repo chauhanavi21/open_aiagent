@@ -111,6 +111,41 @@ def cmd_serve(args) -> int:
     return 0
 
 
+def _buyers(args):
+    from .buyers import BuyerResearch
+
+    return BuyerResearch(Path(Config.load(args.config).data_dir) / "buyers.sqlite3")
+
+
+def cmd_buyers_import(args) -> int:
+    import json
+    from .buyer_import import import_pilot
+
+    print(json.dumps(import_pilot(_buyers(args), args.folder), indent=2))
+    return 0
+
+
+def cmd_buyers_search(args) -> int:
+    import time
+    from .buyers import BuyerSearchFailed
+
+    buyers = _buyers(args)
+    products = [p for p in buyers.overview()["products"] if args.all or p["name"].casefold() == args.product.casefold()]
+    if not products:
+        raise ValueError("No matching product. Import a catalog or add a product in Company Map.")
+    failed = 0
+    for product in products:
+        try:
+            result = buyers.search({"product_id": product["id"]})
+            print(f"{product['name']}: {result['result_count']} results saved", flush=True)
+        except BuyerSearchFailed as exc:
+            failed += 1
+            print(f"{product['name']}: {exc}", file=sys.stderr, flush=True)
+        if args.all:
+            time.sleep(0.35)
+    return int(bool(failed))
+
+
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(prog="agentforge", description="From-scratch AI agent that scales into an AI company.")
     p.add_argument("--config", default=DEFAULT_CONFIG, help="config file (default: agentforge.json)")
@@ -128,6 +163,14 @@ def main(argv: list[str] | None = None) -> int:
     c.add_argument("--name", default="")
     c.set_defaults(fn=cmd_company)
     sub.add_parser("serve", help="start the local HTTP API").set_defaults(fn=cmd_serve)
+    importer = sub.add_parser("buyers-import", help="load the exported buyer pilot into the local research database")
+    importer.add_argument("folder")
+    importer.set_defaults(fn=cmd_buyers_import)
+    search = sub.add_parser("buyers-search", help="search public Freelancer listings and save buyer evidence")
+    scope = search.add_mutually_exclusive_group(required=True)
+    scope.add_argument("--product", help="name of a saved product")
+    scope.add_argument("--all", action="store_true", help="search for each saved product")
+    search.set_defaults(fn=cmd_buyers_search)
     args = p.parse_args(argv)
     try:
         return args.fn(args)
