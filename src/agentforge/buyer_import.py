@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import csv
-from datetime import date, datetime, timezone
+from datetime import datetime
 import json
 from pathlib import Path
 import re
@@ -34,7 +34,8 @@ def import_pilot(research, folder):
                   "open" if "displays open" in lead["when"] else "unconfirmed")
         checked = int(datetime.fromisoformat(lead["checkedAt"]).timestamp())
         match = re.match(r"^\d{4}-\d{2}-\d{2}", lead["when"])
-        posted = int(datetime.combine(date.fromisoformat(match[0]), datetime.min.time(), timezone.utc).timestamp()) if match else None
+        # The pilot provides a date without a time, like Company Map's date field.
+        posted = int(datetime.fromisoformat(match[0]).timestamp()) if match else None
         excerpt = "\n".join(v["excerpt"] for v in lead["evidence"])
         record = research.add_evidence({
             "product_id": keys[lead["product"].casefold()],
