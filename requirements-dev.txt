@@ -24,7 +24,7 @@ py-serializable==2.1.0
 Pygments==2.21.0
 pyparsing==3.3.3
 pytest==9.2.0
-PyYAML==6.0.3
+PyYAML==6.0.4
 requests==2.34.2
 rich==15.0.0
 sortedcontainers==2.4.0
