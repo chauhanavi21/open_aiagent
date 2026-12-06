@@ -1,7 +1,10 @@
+from datetime import datetime
+import json
 import sqlite3
 
 import pytest
 
+from agentforge.buyer_import import import_pilot
 from agentforge.buyers import BuyerResearch, BuyerSearchFailed, now
 from agentforge.config import Config
 from test_saved_runs_api import request, running_server
@@ -83,3 +86,19 @@ def test_buyer_http_routes_require_auth_and_validate_review(tmp_path):
         assert request(base, "/buyers/review", {"lead_id": "a" * 24, "decision": "skip"})[0] == 400
         assert request(base, "/buyers/review", {"lead_id": "a" * 24, "decision": "fit"})[0] == 404
         assert request(base, "/buyers/products", {**PRODUCT, "demo_url": "javascript:alert(1)"})[0] == 400
+
+
+def test_pilot_import_preserves_posted_calendar_date(tmp_path):
+    (tmp_path / "products.csv").write_text("Product,Marketplace query\nMoon Runner,buy browser game\n")
+    pilot = {"qualification": {"leads": [{
+        "product": "Moon Runner", "deal": "Purchase", "buyer": "Example",
+        "when": "2025-11-30", "checkedAt": "2025-12-06T12:00:00+00:00",
+        "url": "https://buyer.example/offer", "evidence": [{"excerpt": "Purchasing games"}],
+        "facts": "Browser game", "gaps": "Open status unknown", "decision": "Recheck",
+    }]}}
+    (tmp_path / "results.json").write_text(json.dumps(pilot))
+    store = BuyerResearch(tmp_path / "buyers.sqlite3")
+    import_pilot(store, tmp_path)
+    product = store.overview()["products"][0]
+    posted_at = store.leads(product["id"])["candidates"][0]["posted_at"]
+    assert datetime.fromtimestamp(posted_at).date().isoformat() == "2025-11-30"
