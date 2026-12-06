@@ -14,7 +14,7 @@ markdown-it-py==4.2.0
 mdurl==0.1.2
 msgpack==1.2.4
 packageurl-python==0.17.6
-packaging==26.3
+packaging==26.4
 pip-requirements-parser==32.0.1
 pip_api==0.0.35
 pip_audit==2.10.1
